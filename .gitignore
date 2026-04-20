@@ -2,3 +2,4 @@ frames_sampled
 *.json
 *.mp4
 *.pt
+*.png

@@ -85,15 +85,27 @@ def linear_interpolate_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
     """
     group = group.sort_values('frame_idx').set_index('frame_idx', drop=False)
 
+    frame_min, frame_max = int(group.index.min()), int(group.index.max())
+    # Reindex to include all intermediate frames
+    all_indices = np.arange(frame_min, frame_max + 1)
+    group = group.reindex(all_indices)
+    group['frame_idx'] = group.index
+    # Preserve constant metadata for the track
+    for col in ['track_id', 'class_id', 'class_name']:
+        if col in group.columns:
+            group[col] = group[col].ffill().bfill()
+
     # Initialise compensated columns with the original values
     for col in BBOX_COLS:
         group[f'{col}_compensated'] = group[col].astype(float)
 
-    frame_min, frame_max = group.index.min(), group.index.max()
-
     for start in range(frame_min, frame_max - step + 1, step):
         end = start + step
         if start not in group.index or end not in group.index:
+            continue
+
+        # Check if they are NaNs (missing in original detections)
+        if pd.isna(group.loc[start, 'x1']) or pd.isna(group.loc[end, 'x1']):
             continue
 
         bbox_start = group.loc[start, BBOX_COLS].values
@@ -101,8 +113,8 @@ def linear_interpolate_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
 
         for k in range(1, step):
             f = start + k
-            if f not in group.index:
-                continue
+            if f > frame_max:
+                break
             alpha = k / step
             group.loc[f, BBOX_COLS_COMP] = (1 - alpha) * bbox_start + alpha * bbox_end
 
@@ -157,22 +169,29 @@ def forward_fill_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
     """
     group = group.sort_values('frame_idx').set_index('frame_idx', drop=False)
 
+    frame_min, frame_max = int(group.index.min()), int(group.index.max())
+    # Reindex to include all intermediate frames
+    all_indices = np.arange(frame_min, frame_max + 1)
+    group = group.reindex(all_indices)
+    group['frame_idx'] = group.index
+    for col in ['track_id', 'class_id', 'class_name']:
+        if col in group.columns:
+            group[col] = group[col].ffill().bfill()
+
     # Initialise compensated columns with the original values
     for col in BBOX_COLS:
         group[f'{col}_compensated'] = group[col].astype(float)
 
-    frame_min, frame_max = group.index.min(), group.index.max()
-
     for start in range(frame_min, frame_max - step + 1, step):
         end = start + step
-        if start not in group.index:
+        if start not in group.index or pd.isna(group.loc[start, 'x1']):
             continue  # no anchor frame to carry forward from
 
         bbox_start = group.loc[start, BBOX_COLS].values
 
         for k in range(1, step):
             f = start + k
-            if f not in group.index or f >= end:
+            if f >= end or f > frame_max:
                 continue
             # Use the last detected frame's bbox (forward-fill)
             group.loc[f, BBOX_COLS_COMP] = bbox_start
@@ -284,6 +303,19 @@ def kalman_filter_group(
     """
     group = group.sort_values('frame_idx').reset_index(drop=True)
 
+    frame_min = int(group['frame_idx'].min())
+    frame_max = int(group['frame_idx'].max())
+    
+    # Identify which frame indices are keyframes (i.e., present in the data)
+    detected_set = set(group['frame_idx'].astype(int).tolist())
+    
+    # Pre-build a full dataframe for the range to store results
+    all_frames = pd.DataFrame({'frame_idx': np.arange(frame_min, frame_max + 1)})
+    all_frames = all_frames.merge(group, on='frame_idx', how='left')
+    for col in ['track_id', 'class_id', 'class_name']:
+        all_frames[col] = all_frames[col].ffill().bfill()
+    group = all_frames
+
     # Initialise compensated columns
     for col in BBOX_COLS:
         group[f'{col}_compensated'] = group[col].astype(float)
@@ -291,29 +323,21 @@ def kalman_filter_group(
     if len(group) < 1:
         return group
 
-    # Identify which frame indices are keyframes (i.e., present in the data)
-    detected_set = set(group['frame_idx'].tolist())
-
     # Build one KF per coordinate, initialised at the first detection
-    first = group.iloc[0]
+    first_detected_row = group[group['frame_idx'].isin(detected_set)].iloc[0]
     kfs = {
-        col: _BBoxKalman(float(first[col]), q_pos=q_pos, q_vel=q_vel, r=r)
+        col: _BBoxKalman(float(first_detected_row[col]), q_pos=q_pos, q_vel=q_vel, r=r)
         for col in BBOX_COLS
     }
 
-    prev_frame = int(first['frame_idx'])
-    # Update KF with the first observation (no prior predict needed)
+    prev_frame = int(first_detected_row['frame_idx'])
+    # Update KF with the first observation
     for col in BBOX_COLS:
-        filtered = kfs[col].update(float(first[col]))
-        group.loc[group['frame_idx'] == prev_frame,
-                  f'{col}_compensated'] = filtered
-
-    # Iterate over the full integer frame range between first and last detection
-    frame_min = int(group['frame_idx'].min())
-    frame_max = int(group['frame_idx'].max())
+        filtered = kfs[col].update(float(first_detected_row[col]))
+        group.loc[group['frame_idx'] == prev_frame, f'{col}_compensated'] = filtered
 
     for f in range(frame_min + 1, frame_max + 1):
-        dt = f - prev_frame  # may be > 1 if consecutive detections are sparse
+        dt = f - prev_frame
 
         if f in detected_set:
             # Keyframe: predict then update
@@ -324,13 +348,11 @@ def kalman_filter_group(
                 group.at[row_idx, f'{col}_compensated'] = filtered
             prev_frame = f
         else:
-            # Intermediate frame not in the DataFrame → skip (no row to fill)
-            # If it IS in the DataFrame (d ≥ 1 case), fill with predict
-            if f in detected_set:
-                pass  # handled above
-            # Predict to advance internal KF state for next step
+            # Intermediate frame: predict only, use predicted as compensated
+            row_idx = group.index[group['frame_idx'] == f][0]
             for col in BBOX_COLS:
-                kfs[col].predict(dt=1)
+                predicted = kfs[col].predict(dt=1)
+                group.at[row_idx, f'{col}_compensated'] = predicted
             prev_frame = f
 
     return group
