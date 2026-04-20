@@ -36,7 +36,7 @@ def process_images(input_folder, output_json):
             # 4. Giới hạn 20 ID mỗi ảnh (lấy 20 đối tượng đầu tiên)
             count = 0
             for i in range(len(ids)):
-                if count >= 2:
+                if count >= 20:
                     break
                 
                 det = {

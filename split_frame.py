@@ -1,7 +1,7 @@
 import cv2
 import os
 
-video_path = 'test_video.mp4'
+video_path = 'test_video_3.mp4'
 output_folder = 'frames_sampled'
 skip_interval = 1
 

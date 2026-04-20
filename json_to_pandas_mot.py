@@ -60,6 +60,9 @@ def calculate_iou(box1: list, box2: list) -> float:
 # Core: linear interpolation
 # ──────────────────────────────────────────────
 
+METHOD_LINEAR  = "linear"
+METHOD_FORWARD = "forward"
+
 def linear_interpolate_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
     """
     Linearly interpolate bounding boxes for a single track.
@@ -127,6 +130,107 @@ def apply_linear_interpolation(df: pd.DataFrame, d: int = 10) -> pd.DataFrame:
 
 
 # ──────────────────────────────────────────────
+# Core: forward-fill (last detected frame)
+# ──────────────────────────────────────────────
+
+def forward_fill_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
+    """
+    Forward-fill bounding boxes for a single track.
+
+    For each keyframe pair (start, start+step), intermediate frames that
+    are missing (or present but need compensation) are assigned the bbox
+    of the *previous* detected keyframe (start), i.e.:
+        compensated = bbox_start   (for frames start+1 … start+step-1)
+
+    This is equivalent to "last observation carried forward" (LOCF).
+
+    Parameters
+    ----------
+    group : DataFrame for a single track_id, containing frame_idx and BBOX_COLS.
+    step  : distance between two keyframes (= d + 1, where d is the number of
+            intermediate frames).
+
+    Returns
+    -------
+    DataFrame with *_compensated columns filled in.
+    """
+    group = group.sort_values('frame_idx').set_index('frame_idx', drop=False)
+
+    # Initialise compensated columns with the original values
+    for col in BBOX_COLS:
+        group[f'{col}_compensated'] = group[col].astype(float)
+
+    frame_min, frame_max = group.index.min(), group.index.max()
+
+    for start in range(frame_min, frame_max - step + 1, step):
+        end = start + step
+        if start not in group.index:
+            continue  # no anchor frame to carry forward from
+
+        bbox_start = group.loc[start, BBOX_COLS].values
+
+        for k in range(1, step):
+            f = start + k
+            if f not in group.index or f >= end:
+                continue
+            # Use the last detected frame's bbox (forward-fill)
+            group.loc[f, BBOX_COLS_COMP] = bbox_start
+
+    return group
+
+
+def apply_forward_fill(df: pd.DataFrame, d: int = 10) -> pd.DataFrame:
+    """
+    Apply forward-fill compensation to the full DataFrame, grouped by track_id.
+
+    Missing intermediate frames are assigned the bbox of the previous
+    detected keyframe instead of being linearly interpolated.
+
+    Parameters
+    ----------
+    df : Input DataFrame (from load_detections).
+    d  : Number of intermediate frames between two keyframes (default = 10).
+
+    Returns
+    -------
+    Compensated DataFrame with a reset index.
+    """
+    step = d + 1
+    processed = [
+        forward_fill_group(group, step)
+        for _, group in df.groupby('track_id')
+    ]
+    return pd.concat(processed).reset_index(drop=True)
+
+
+def apply_compensation(
+    df: pd.DataFrame,
+    d: int = 10,
+    method: str = METHOD_LINEAR,
+) -> pd.DataFrame:
+    """
+    Dispatch to the chosen motion-compensation method.
+
+    Parameters
+    ----------
+    df     : Input DataFrame (from load_detections).
+    d      : Number of intermediate frames between keyframes (default = 10).
+    method : ``"linear"``  – linear interpolation between adjacent keyframes.
+             ``"forward"`` – forward-fill (last detected frame carried forward).
+
+    Returns
+    -------
+    Compensated DataFrame.
+    """
+    if method == METHOD_LINEAR:
+        return apply_linear_interpolation(df, d=d)
+    elif method == METHOD_FORWARD:
+        return apply_forward_fill(df, d=d)
+    else:
+        raise ValueError(f"Unknown method '{method}'. Choose '{METHOD_LINEAR}' or '{METHOD_FORWARD}'.")
+
+
+# ──────────────────────────────────────────────
 # Evaluation / metrics
 # ──────────────────────────────────────────────
 
@@ -160,7 +264,13 @@ def print_summary(df: pd.DataFrame) -> None:
 # ──────────────────────────────────────────────
 
 if __name__ == "__main__":
+    # Chọn phương pháp bù chuyển động:
+    #   METHOD_LINEAR  – nội suy tuyến tính giữa hai keyframe
+    #   METHOD_FORWARD – giữ nguyên giá trị frame trước đó được detect
+    METHOD = METHOD_FORWARD        # ← thay thành METHOD_FORWARD để dùng forward-fill
+
     df_raw    = load_detections("detection_results.json")
-    df_interp = apply_linear_interpolation(df_raw, d=10)
+    df_interp = apply_compensation(df_raw, d=1, method=METHOD)
     df_result = compute_iou_column(df_interp)
+    print(f"\n[Method: {METHOD}]")
     print_summary(df_result)
