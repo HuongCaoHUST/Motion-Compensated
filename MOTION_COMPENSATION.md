@@ -9,16 +9,18 @@
 
 Trong bài toán theo dõi đối tượng (Object Tracking / MOT), detector thường chạy định kỳ (ví dụ: cứ mỗi `d + 1` frame mới detect một lần). Các frame **trung gian** (không được detect) cần được ước tính vị trí bounding box thông qua thuật toán **bù chuyển động**.
 
-Module này hỗ trợ hai phương pháp:
+Module này hỗ trợ **ba phương pháp**:
 
-| Phương pháp | Hàm API | Hằng số |
-|---|---|---|
-| Nội suy tuyến tính | `apply_linear_interpolation` | `METHOD_LINEAR = "linear"` |
-| Forward-fill (LOCF) | `apply_forward_fill` | `METHOD_FORWARD = "forward"` |
+| # | Phương pháp | Hàm API | Hằng số |
+|---|---|---|---|
+| 1 | Nội suy tuyến tính | `apply_linear_interpolation` | `METHOD_LINEAR = "linear"` |
+| 2 | Forward-fill (LOCF) | `apply_forward_fill` | `METHOD_FORWARD = "forward"` |
+| 3 | Kalman Filter (CV) | `apply_kalman_filter` | `METHOD_KALMAN = "kalman"` |
 
-Cả hai đều được gọi qua hàm thống nhất:
+Tất cả đều được gọi qua hàm thống nhất:
 ```python
 apply_compensation(df, d=10, method=METHOD_LINEAR)
+apply_compensation(df, method=METHOD_KALMAN, q_pos=1e-2, q_vel=1e-3, r=0.1)
 ```
 
 ---
@@ -194,61 +196,200 @@ def forward_fill_group(group: pd.DataFrame, step: int) -> pd.DataFrame:
 
 ---
 
-## 5. So sánh hai phương pháp
+## 5. Phương pháp 3: Kalman Filter (Constant Velocity Model)
 
-### 5.1. Bảng so sánh tổng quát
+### 5.1. Ý tưởng
 
-| Tiêu chí | Linear Interpolation | Forward-Fill (LOCF) |
-|---|:---:|:---:|
-| **Cần keyframe end?** | ✅ Có | ❌ Không |
-| **Phù hợp real-time?** | ❌ | ✅ |
-| **Độ chính xác (IoU)** | Cao (~0.981) | Trung bình (~0.962) |
-| **Giả định chuyển động** | Đều (tuyến tính) | Đứng yên |
-| **Độ phức tạp** | $O(n \cdot d)$ | $O(n \cdot d)$ |
-| **Xử lý off-line** | ✅ Tốt nhất | ✅ Được |
-| **Xử lý on-line/streaming** | ❌ Không thể | ✅ Tốt nhất |
+Kalman Filter (KF) là bộ lọc tối ưu cho hệ thống tuyến tính với nhiễu Gaussian. Thay vì chỉ nội suy hay sao chép giá trị, KF **duy trì một mô hình trạng thái nội bộ** (vị trí + vận tốc) và cập nhật liên tục qua hai bước:
 
-### 5.2. Kết quả thực nghiệm
+1. **Predict (dự đoán):** dùng mô hình vật lý để ước tính trạng thái tiếp theo.
+2. **Update (cập nhật):** khi có observation (keyframe), hiệu chỉnh dự đoán bằng cách kết hợp có trọng số giữa mô hình và đo lường.
 
-Dữ liệu test: 2 track (track_id 1 & 2), `d = 1` (step = 2):
+Mô hình sử dụng: **Constant Velocity (CV)** — vận tốc không đổi giữa các bước thời gian.
 
-| Phương pháp | Mean IoU (interpolated frames) |
+> Mỗi tọa độ `x1, y1, x2, y2` được lọc **độc lập** bởi một KF riêng.
+
+### 5.2. Mô hình trạng thái
+
+**Vector trạng thái** (state vector) cho mỗi tọa độ:
+
+$$\mathbf{x} = \begin{bmatrix} p \\ v \end{bmatrix}$$
+
+Trong đó $p$ = vị trí (position), $v$ = vận tốc (velocity).
+
+**Observation** $z = [p]$ — chỉ đo được vị trí (bbox từ detector).
+
+### 5.3. Các ma trận Kalman
+
+| Ma trận | Ký hiệu | Giá trị | Ý nghĩa |
+|---|---|---|---|
+| Transition | $F$ | $\begin{bmatrix}1 & \Delta t \\ 0 & 1\end{bmatrix}$ | Mô hình vật lý CV |
+| Observation | $H$ | $\begin{bmatrix}1 & 0\end{bmatrix}$ | Chỉ quan sát vị trí |
+| Process noise | $Q$ | $\text{diag}(q_p, q_v) \cdot \Delta t^2$ | Mức độ bất định của mô hình |
+| Measurement noise | $R$ | $[r]$ | Độ nhiễu của detector |
+| Covariance | $P$ | $I_2$ (khởi tạo) | Độ không chắc chắn của trạng thái |
+
+### 5.4. Hai bước lặp
+
+#### Bước 1 — Predict (mọi frame, kể cả frame trung gian)
+
+$$\hat{\mathbf{x}}_{k|k-1} = F \cdot \mathbf{x}_{k-1}$$
+$$P_{k|k-1} = F P_{k-1} F^\top + Q$$
+
+Áp dụng tại **frame trung gian**: chỉ chạy predict, không có $z$ → dùng $\hat{p}$ làm compensated.
+
+#### Bước 2 — Update (chỉ tại keyframe)
+
+$$S = H P_{k|k-1} H^\top + R$$
+$$K = P_{k|k-1} H^\top S^{-1} \quad \text{(Kalman gain)}$$
+$$\mathbf{x}_k = \hat{\mathbf{x}}_{k|k-1} + K\,(z_k - H\hat{\mathbf{x}}_{k|k-1})$$
+$$P_k = (I - K H)\, P_{k|k-1}$$
+
+Áp dụng tại **keyframe**: kết hợp dự đoán với observation → bbox được **làm mịn (smoothed)**.
+
+### 5.5. Vai trò của các tham số nhiễu
+
+| Tham số | Mặc định | Ý nghĩa |
+|---|---|---|
+| `q_pos` | `1e-2` | Nhiễu quá trình trên vị trí; tăng → KF linh hoạt hơn với thay đổi vị trí |
+| `q_vel` | `1e-3` | Nhiễu quá trình trên vận tốc; tăng → KF cho phép gia tốc lớn hơn |
+| `r` | `1e-1` | Nhiễu đo lường; **tăng r** → tin mô hình hơn detector; **giảm r** → tin detector hơn |
+
+### 5.6. Ví dụ số
+
+Cho tọa độ $x1$, khởi tạo tại frame 0: $p_0 = 100$, $v_0 = 0$.
+Vận tốc thực tế: +10 px/frame. Detector đo: frame 0 = 100, frame 2 = 120 (step = 2).
+
+**Frame 1 (intermediate, $\Delta t = 1$):**
+$$\hat{p}_1 = p_0 + v_0 \cdot 1 = 100 + 0 = 100 \quad \text{(predict)}$$
+
+**Frame 2 (keyframe, $z = 120$):**
+$$\hat{p}_2 = \hat{p}_1 + \hat{v}_1 \cdot 1 = 100 \quad \text{(predict)}$$
+$$K \approx 0.99 \quad \text{(gain cao vì } P \text{ lớn)}$$
+$$p_2 = 100 + 0.99 \times (120 - 100) = \mathbf{119.8} \quad \text{(update)}$$
+
+→ Vận tốc được học dần: $v_2 \approx +9.9$, frame 3 sẽ predict $\hat{p}_3 \approx 129.7$.
+
+### 5.7. Triển khai (Python)
+
+```python
+class _BBoxKalman:
+    """Kalman filter cho một tọa độ scalar, mô hình Constant Velocity."""
+    def __init__(self, init_pos, q_pos=1e-2, q_vel=1e-3, r=1e-1):
+        self.x = np.array([[init_pos], [0.0]])   # [position, velocity]
+        self.P = np.eye(2)
+        self.H = np.array([[1.0, 0.0]])
+        self.R = np.array([[r]])
+        self.Q_diag = np.array([q_pos, q_vel])
+
+    def predict(self, dt=1.0):
+        F = np.array([[1.0, dt], [0.0, 1.0]])
+        Q = np.diag(self.Q_diag * dt**2)
+        self.x = F @ self.x
+        self.P = F @ self.P @ F.T + Q
+        return float(self.x[0, 0])
+
+    def update(self, z):
+        S = self.H @ self.P @ self.H.T + self.R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ (np.array([[z]]) - self.H @ self.x)
+        self.P = (np.eye(2) - K @ self.H) @ self.P
+        return float(self.x[0, 0])
+
+# Mỗi track dùng 4 KF (x1, y1, x2, y2) độc lập
+# Keyframe  → predict(dt) rồi update(measurement)
+# Intermediate → chỉ predict(dt=1), không update
+```
+
+### 5.8. Ưu / Nhược điểm
+
+| | |
 |---|---|
-| **Linear** | **0.9815** |
-| **Forward-fill** | **0.9625** |
-
-> **Nhận xét:** Linear interpolation cho IoU cao hơn ~2% trong điều kiện off-line. Forward-fill vẫn đạt IoU > 0.96, là lựa chọn tốt trong xử lý streaming.
+| ✅ **Ưu điểm** | Lọc nhiễu (smoothing) trên cả keyframe, không chỉ interpolate |
+| ✅ | Học vận tốc chuyển động → predict tốt hơn forward-fill |
+| ✅ | Causal: chỉ cần dữ liệu quá khứ → dùng được real-time |
+| ✅ | Xử lý tốt khi detector bị jitter (rung bbox) |
+| ⚠️ **Nhược điểm** | Cần tune tham số `q_pos`, `q_vel`, `r` |
+| ⚠️ | Thời gian hội tụ vận tốc cần vài keyframe đầu |
+| ⚠️ | Phức tạp hơn hai phương pháp kia |
 
 ---
 
-## 6. Hướng dẫn sử dụng
+## 6. So sánh ba phương pháp
 
-### 6.1. Chạy trực tiếp
+### 6.1. Bảng so sánh tổng quát
+
+| Tiêu chí | Linear | Forward-Fill | Kalman Filter |
+|---|:---:|:---:|:---:|
+| **Cần keyframe end?** | ✅ Có | ❌ Không | ❌ Không |
+| **Phù hợp real-time?** | ❌ | ✅ | ✅ |
+| **Làm mịn keyframe?** | ❌ | ❌ | ✅ |
+| **Học vận tốc?** | ❌ | ❌ | ✅ |
+| **Độ chính xác (IoU)** | Cao (~0.981) | Trung bình (~0.962) | Phụ thuộc tune |
+| **Giả định chuyển động** | Đều, tuyến tính | Đứng yên | Vận tốc không đổi (CV) |
+| **Độ phức tạp tính toán** | $O(n \cdot d)$ | $O(n \cdot d)$ | $O(n \cdot 4 \cdot 2^2)$ |
+| **Xử lý off-line** | ✅ Tốt nhất | ✅ Được | ✅ Tốt |
+| **Xử lý on-line/streaming** | ❌ Không thể | ✅ Tốt nhất | ✅ Tốt |
+| **Cần tune tham số?** | ❌ | ❌ | ✅ (`q_pos`, `q_vel`, `r`) |
+
+### 6.2. Kết quả thực nghiệm
+
+Dữ liệu test: 2 track (track_id 1 & 2), `d = 1` (step = 2):
+
+| Phương pháp | Mean IoU (interpolated frames) | Ghi chú |
+|---|---|---|
+| **Linear** | **0.9815** | Off-line, cần cả 2 keyframe |
+| **Forward-fill** | **0.9625** | Causal, real-time |
+| **Kalman Filter** | *phụ thuộc tune* | Causal + smoothing |
+
+> **Gợi ý chọn phương pháp:**
+> - **Off-line, độ chính xác cao nhất** → `METHOD_LINEAR`
+> - **Real-time, đơn giản** → `METHOD_FORWARD`
+> - **Real-time, detector jitter nhiều** → `METHOD_KALMAN`
+
+---
+
+## 7. Hướng dẫn sử dụng
+
+### 7.1. Chạy trực tiếp
 
 ```bash
 # Chỉnh METHOD trong __main__ rồi chạy:
 python json_to_pandas_mot.py
 ```
 
-### 6.2. Import vào module khác
+### 7.2. Import vào module khác
 
 ```python
 from json_to_pandas_mot import load_detections, apply_compensation, compute_iou_column
-from json_to_pandas_mot import METHOD_LINEAR, METHOD_FORWARD
+from json_to_pandas_mot import METHOD_LINEAR, METHOD_FORWARD, METHOD_KALMAN
 
 df_raw = load_detections("detection_results.json")
 
-# --- Off-line: dùng nội suy tuyến tính ---
+# --- Off-line: nội suy tuyến tính ---
 df_linear = apply_compensation(df_raw, d=10, method=METHOD_LINEAR)
 
-# --- Real-time / streaming: dùng forward-fill ---
+# --- Real-time, đơn giản: forward-fill ---
 df_ffill  = apply_compensation(df_raw, d=10, method=METHOD_FORWARD)
 
+# --- Real-time, smoothing: Kalman Filter ---
+df_kalman = apply_compensation(df_raw, method=METHOD_KALMAN,
+                               q_pos=1e-2, q_vel=1e-3, r=0.1)
+
 # Đánh giá
-df_result = compute_iou_column(df_linear)
+df_result = compute_iou_column(df_kalman)
 ```
 
-### 6.3. Tham số `d`
+### 7.3. Tinh chỉnh Kalman Filter
+
+| Tình huống | Gợi ý điều chỉnh |
+|---|---|
+| Detector ổn định, ít jitter | Giảm `r` → tin detector hơn |
+| Detector jitter nhiều | Tăng `r` → tin mô hình nhiều hơn |
+| Đối tượng tăng tốc đột ngột | Tăng `q_vel` → cho phép vận tốc thay đổi nhanh |
+| Cần bbox mượt hơn | Giảm `q_pos` và `q_vel` |
+
+### 7.4. Tham số `d` (cho Linear và Forward-fill)
 
 | `d` | `step` | Ý nghĩa |
 |---|---|---|
@@ -258,7 +399,7 @@ df_result = compute_iou_column(df_linear)
 
 ---
 
-## 7. Sơ đồ luồng xử lý
+## 8. Sơ đồ luồng xử lý
 
 ```
 detection_results.json
@@ -269,11 +410,12 @@ detection_results.json
          ▼
   apply_compensation(df, d, method)
          │
-    ┌────┴────┐
-    ▼         ▼
- linear    forward
-    │         │
-    └────┬────┘
+    ┌────┼────────────┐
+    ▼    ▼            ▼
+ linear  forward    kalman
+  (off-line)  (causal)  (causal+smooth)
+    │         │            │
+    └────┬────┘────────────┘
          │
          ▼
   compute_iou_column()
@@ -284,8 +426,10 @@ detection_results.json
 
 ---
 
-## 8. Nguồn tham khảo
+## 9. Nguồn tham khảo
 
 - [Wikipedia – Linear interpolation](https://en.wikipedia.org/wiki/Linear_interpolation)
 - [Wikipedia – Imputation (statistics) – LOCF](https://en.wikipedia.org/wiki/Imputation_(statistics)#Last_observation_carried_forward)
+- [Wikipedia – Kalman filter](https://en.wikipedia.org/wiki/Kalman_filter)
+- [Constant Velocity model in tracking](https://en.wikipedia.org/wiki/Kalman_filter#Example_application,_technical)
 - [Intersection over Union (IoU)](https://en.wikipedia.org/wiki/Jaccard_index)
